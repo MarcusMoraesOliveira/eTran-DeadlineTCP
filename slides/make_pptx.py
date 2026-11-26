@@ -18,7 +18,9 @@ SANS, MONO = "Calibri", "Consolas"
 C = dict(ink="12161C", ink2="4C5563", ink3="7C8594", rule="E2E5EA", box="D5D9E0", soft="F2F4F7",
          a="2A78D6", asoft="E6F0FB", aline="9CC0EC", b="EB6834", bsoft="FDEEE7", good="1F7A3F",
          bad="B3261E", white="FFFFFF", slot="E6E9EE", grid="ECEEF2")
-TOTAL = 15
+import sys
+FASE8 = "--fase8" in sys.argv   # also Phases 7-8 (slides 16-21) -> DeadlineTCP_Fase8.pptx
+TOTAL = 21 if FASE8 else 15
 ox, oy = 0, 0  # origin of the current figure (set per slide)
 
 
@@ -135,7 +137,7 @@ def new_slide():
 
 # ---------------- 1. Title ----------------
 s = new_slide()
-text(s, 80, 278, 1120, 24, "DEADLINETCP NO ETRAN · FASES 5 E 6", 15, "a", font=MONO)
+text(s, 80, 278, 1120, 24, "DEADLINETCP NO ETRAN · FASES 5 A 8" if FASE8 else "DEADLINETCP NO ETRAN · FASES 5 E 6", 15, "a", font=MONO)
 text(s, 80, 310, 1120, 70, "DeadlineTCP", 52, "ink", True)
 text(s, 80, 392, 1000, 40, "Pacing guiado por deadline na pilha TCP AF_XDP / eBPF do eTran.", 26, "ink2")
 footer(s, 1, "DeadlineTCP")
@@ -385,8 +387,10 @@ for i, (h, items) in enumerate(cols):
 footer(s, 9, "DeadlineTCP")
 
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "phase6_slides.py")).read())
+if FASE8:
+    exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "phase7_8_slides.py")).read())
 
-out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DeadlineTCP_Fase6.pptx")
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DeadlineTCP_Fase8.pptx" if FASE8 else "DeadlineTCP_Fase6.pptx")
 os.makedirs(os.path.dirname(out), exist_ok=True)
 prs.save(out)
 print("saved", out)

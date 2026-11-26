@@ -5,7 +5,7 @@
 OUT=$1
 {
     echo "{\"t_ns\": $(date +%s%N), \"clk_tck\": $(getconf CLK_TCK),"
-    echo "\"bpf\": $(sudo bpftool -j prog show 2>/dev/null || echo '[]'),"
+    if [ "${P8_SNAP_BPF:-0}" = 1 ]; then echo "\"bpf\": $(sudo ./bpf_prog_stats 2>/dev/null || echo "[]"),"; else echo "\"bpf\": [],"; fi
     echo "\"cpu_ticks\": {"
     first=1
     for p in micro_kernel epoll_server; do

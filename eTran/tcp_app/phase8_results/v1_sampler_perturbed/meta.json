@@ -1,0 +1,3 @@
+{"name": "phase8", "date": "2026-11-26T05:30:20-07:00", "git": "00b7dc6-dirty",
+ "workloads": "p8_twoclass_N4 p8_twoclass_N16 p8_tight_N16 rpc web bulk", "systems": "etran modes d2tcp hybrid cubic bbr dctcp", "reps": 3, "mk_base": "-g 8192 -t 65536", "kernel": "6.6.0-eTran+",
+ "receiver": "node-5", "nic": "1 queue (ethtool -L combined 1), rx-usecs 5, set by micro_kernel; XDP detached for Linux runs", "sender": "node-4", "timeout_s": 30, "app_cpu": "2"}

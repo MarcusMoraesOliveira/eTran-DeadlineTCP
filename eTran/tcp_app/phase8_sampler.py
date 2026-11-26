@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from deadline_stats import FMT, FIELDS, MAX_TCP_FLOWS  # noqa: E402
 
 BPF_SYSCALL, BPF_MAP_GET_FD_BY_ID = 321, 14
+RESCAN_NS = 100_000_000
 STRUCT_NP = {"Q": "<u8", "q": "<i8", "I": "<u4", "H": "<u2"}
 
 
@@ -92,9 +93,15 @@ def main():
         signal.signal(s, lambda *_: stop.__setitem__(0, True))
     rows = []
     t_end = time.monotonic() + max_s
+    idx, last_scan = np.empty(0, dtype=np.int64), 0
     while not stop[0] and time.monotonic() < t_end:
         now = time.monotonic_ns()
-        idx = np.nonzero(dl["start_ns"] >= t0)[0]
+        # full scan for new connections only every RESCAN_NS: scanning all 65536
+        # entries (21 MB) every 2 ms perturbed the experiment (Bulk deadlines missed
+        # only with the sampler on); per sample only the active entries are read
+        if now - last_scan >= RESCAN_NS:
+            idx = np.nonzero(dl["start_ns"] >= t0)[0]
+            last_scan = now
         if idx.size:
             d = dl[idx]
             c = cc[idx]

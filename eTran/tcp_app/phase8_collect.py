@@ -143,7 +143,7 @@ def main():
                         cpu = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
                     elif (m := WLL.match(line)):
                         wlm = (int(m.group(1)), int(m.group(2)), float(m.group(3)))
-                done = "EXIT=0" in log[-1] if log else False
+                done = "EXIT=0" in log
                 done = done and len(fct) == n
                 tx = by_conn_order(load_jsonl(os.path.join(d, "flows_tx.jsonl")), n)
                 rx = by_conn_order(load_jsonl(os.path.join(d, "flows_rx.jsonl")), n)

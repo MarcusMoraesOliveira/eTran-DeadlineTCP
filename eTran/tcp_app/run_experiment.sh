@@ -47,11 +47,20 @@ for f in phase8_sampler.py phase8_ss_sampler.sh phase8_snapshot.sh phase8_sender
     scp -q $f $SENDER:$TCP_APP/
 done
 # per-program eBPF run time / count (small cost per program run, the same for all systems)
-sudo sysctl -q kernel.bpf_stats_enabled=1; ssh $SENDER "sudo sysctl -q kernel.bpf_stats_enabled=1"
+# P8_BPF_STATS=0 / P8_SAMPLER=0 turn the instrumentation off (control runs)
+P8_BPF_STATS=${P8_BPF_STATS:-1}
+P8_SAMPLER=${P8_SAMPLER:-1}
+P8_COLLECT=${P8_COLLECT:-1}   # 0: no eBPF snapshots / per-flow dumps (bisecting)
+# per-program eBPF stats in the snapshots: off by default. Opening the programs by id
+# right after a client exits (its per-app egress program is being torn down) made every
+# second eTran run on the same micro_kernel crash; the sender's egress program is gone
+# after the client exits anyway. Measure eBPF cost separately (P8_SNAP_BPF=1 at own risk)
+export P8_SNAP_BPF=${P8_SNAP_BPF:-0}
+sudo sysctl -q kernel.bpf_stats_enabled=$P8_BPF_STATS; ssh $SENDER "sudo sysctl -q kernel.bpf_stats_enabled=$P8_BPF_STATS"
 [ -f "$OUT/meta.json" ] || cat > "$OUT/meta.json" <<EOF
 {"name": "$NAME", "date": "$(date -Iseconds)", "git": "$(git -C $ETRAN rev-parse --short HEAD)$(git -C $ETRAN diff --quiet || echo -dirty)",
  "workloads": "$WORKLOADS", "systems": "$SYSTEMS", "reps": $REPS, "mk_base": "$MK_BASE", "kernel": "$(uname -r)",
- "receiver": "$(hostname -s)", "nic": "1 queue (ethtool -L combined 1), rx-usecs 5, set by micro_kernel; XDP detached for Linux runs", "sender": "$(ssh $SENDER hostname -s)", "timeout_s": $TIMEOUT, "app_cpu": "$APP_CPU"}
+ "fresh_stack_per_run": ${P8_FRESH:-1}, "bpf_stats": $P8_BPF_STATS, "bpf_snapshots": $P8_SNAP_BPF, "sampler": $P8_SAMPLER, "receiver": "$(hostname -s)", "nic": "1 queue (ethtool -L combined 1), rx-usecs 5, set by micro_kernel; XDP detached for Linux runs", "sender": "$(ssh $SENDER hostname -s)", "timeout_s": $TIMEOUT, "app_cpu": "$APP_CPU"}
 EOF
 
 mode=""
@@ -60,6 +69,17 @@ etran_up() {  # $1 = policy
     sudo pkill -x epoll_server; sleep 1
     MK_ARGS="$MK_BASE -P $1" ./phase6_bench.sh restart > /dev/null || { echo "eTran start failed"; exit 1; }
     mode=etran-$1
+}
+# eTran clients always use source ports 1000, 1001, ...: a run started while the
+# receiver still tears down the previous run's connections reuses their 4-tuples
+# and broke in loss recovery (every second run failed without the sampler's delay)
+etran_wait_idle() {
+    for _ in $(seq 100); do
+        n=$(sudo bpftool -j map dump name bpf_tcp_conn_ma 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null)
+        [ "${n:-0}" = 0 ] && return 0
+        sleep 0.1
+    done
+    echo "  warning: $n receiver connections still open after 10 s"
 }
 linux_up() {  # $1 = congestion control
     [ "$mode" = "linux-$1" ] && return 0
@@ -89,18 +109,23 @@ for wl in $WORKLOADS; do
             [ -e "$D/client.log" ] && continue
             # fresh server for Linux and for many-connection workloads: state of
             # the previous run's closed connections degraded the next runs (Phase 7)
-            if [ $KIND = linux ] || [ "$nflows" -gt 100 ]; then mode=""; fi
+            # P8_FRESH=1 (default): restart eTran before every run. A run on a stack
+            # that already ran a client failed in loss recovery about every second time
+            # (timing dependent, not found yet); the first run after a start never did
+            if [ $KIND = linux ] || [ "$nflows" -gt 100 ] || [ "${P8_FRESH:-1}" = 1 ]; then mode=""; fi
             case $sys in
                 etran) etran_up modes ;;
                 modes|d2tcp|hybrid) etran_up $sys ;;
                 *) linux_up $sys ;;
             esac
+            [ $KIND = etran ] && etran_wait_idle
+            sleep "${P8_GAP:-0}"
             mkdir -p "$D"
             RX_T0=$(python3 -c 'import time; print(time.monotonic_ns())')
-            ./phase8_snapshot.sh "$D/snap_rx_before.json"
-            ssh $SENDER "$TCP_APP/phase8_sender_run.sh $KIND $SERVER_IP $CMD -i $SERVER_IP -b $MSG -w /tmp/p8wl/$wl.txt" > "$D/client.log" 2>&1
-            ./phase8_snapshot.sh "$D/snap_rx_after.json"
-            [ $KIND = etran ] && sudo python3 phase6_flowdump.py "$RX_T0" > "$D/flows_rx.jsonl" 2>/dev/null
+            [[ $P8_COLLECT =~ ^(1|s)$ ]] && ./phase8_snapshot.sh "$D/snap_rx_before.json"
+            ssh $SENDER "P8_SAMPLER=$P8_SAMPLER P8_COLLECT=$P8_COLLECT P8_TIME=${P8_TIME:-1} P8_SNAP_BPF=${P8_SNAP_BPF:-1} $TCP_APP/phase8_sender_run.sh $KIND $SERVER_IP $CMD -i $SERVER_IP -b $MSG -w /tmp/p8wl/$wl.txt" > "$D/client.log" 2>&1
+            [[ $P8_COLLECT =~ ^(1|s)$ ]] && ./phase8_snapshot.sh "$D/snap_rx_after.json"
+            [[ $P8_COLLECT =~ ^(1|d)$ ]] && [ $KIND = etran ] && sudo python3 phase6_flowdump.py "$RX_T0" > "$D/flows_rx.jsonl" 2>/dev/null
             scp -q $SENDER:/tmp/p8_snap_before.json "$D/snap_tx_before.json"
             scp -q $SENDER:/tmp/p8_snap_after.json "$D/snap_tx_after.json"
             if [ $KIND = etran ]; then
