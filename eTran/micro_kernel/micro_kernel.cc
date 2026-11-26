@@ -66,6 +66,7 @@ int opt_workload_type = 5;
  */
 unsigned int opt_tcp_rx_buf_size = 524288;
 unsigned int opt_tcp_tx_buf_size = 524288;
+int opt_dl_policy = DL_POLICY_MODES;
 
 static int system_init(void)
 {
@@ -103,7 +104,7 @@ static int parse_mc_args(int argc, char *argv[])
     int opt;
     int ret = 0;
 
-    while ((opt = getopt(argc, argv, "q:i:l:t:g:nbhw:")) != -1)
+    while ((opt = getopt(argc, argv, "q:i:l:t:g:nbhw:P:")) != -1)
     {
         switch (opt)
         {
@@ -130,6 +131,19 @@ static int parse_mc_args(int argc, char *argv[])
                 goto out;
             }
             opt_tcp_tx_buf_size = opt_tcp_rx_buf_size;
+            break;
+        case 'P':
+            if (!strcmp(optarg, "modes"))
+                opt_dl_policy = DL_POLICY_MODES;
+            else if (!strcmp(optarg, "d2tcp"))
+                opt_dl_policy = DL_POLICY_D2TCP;
+            else if (!strcmp(optarg, "hybrid"))
+                opt_dl_policy = DL_POLICY_HYBRID;
+            else
+            {
+                ret = -EINVAL;
+                goto out;
+            }
             break;
         case 't':
             /* TCP send buffer only (after -l): a send buffer smaller than the
@@ -164,7 +178,8 @@ static int parse_mc_args(int argc, char *argv[])
                     "\t[-w Workload type], default:5\n"
                     "TCP options:\n"
                     "\t[-l TCP buffer size], default:524288\n"
-                    "\t[-t TCP send buffer size, after -l], default: -l\n");
+                    "\t[-t TCP send buffer size, after -l], default: -l\n"
+                    "\t[-P deadline policy: modes | d2tcp | hybrid], default: modes\n");
             ret = -EINVAL;
             goto out;
         }

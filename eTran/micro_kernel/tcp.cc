@@ -61,6 +61,9 @@ extern void timely_cc(struct tcp_connection *c, struct bpf_cc_snapshot *cc, uint
 extern void dctcp_wnd_cc(struct tcp_connection *c, struct bpf_cc_snapshot *cc, uint64_t curr_tsc);
 extern void dctcp_rate_cc(struct tcp_connection *c, struct bpf_cc_snapshot *cc, uint64_t curr_tsc);
 extern void deadline_cc(struct tcp_connection *c, struct deadline_tcp_state *dl, uint64_t now_ns);
+extern double d2tcp_d(struct tcp_connection *c, struct deadline_tcp_state *dl, uint64_t now_ns);
+/* hybrid policy: run an allocation round right away (new deadline set) */
+static bool hy_force = false;
 
 // APPIN_TCP_EVENT_NEWCONN
 void notify_app_tcp_event_newconn(struct app_ctx_per_thread *tctx, opaque_ptr l, int fd, uint32_t remote_ip, uint16_t remote_port);
@@ -1030,6 +1033,26 @@ void poll_tcp_cc_to(void)
     next_tcp_cc_to_tsc = UINT64_MAX;
     
     tcp_connections_lock.lock();
+
+    if (opt_dl_policy == DL_POLICY_HYBRID)
+    {
+        static uint64_t hy_last_ns = 0;
+        uint64_t now_ns = monotonic_ns();
+        if (hy_force || now_ns - hy_last_ns >= HY_INTERVAL_NS)
+        {
+            std::vector<struct tcp_connection *> conns;
+            for (auto &kv : tcp_connections)
+            {
+                struct tcp_connection *x = kv.second;
+                if (x->type == TCP_CONN_TYPE_NORMAL && x->status == CONN_OPEN && x->cc_idx < MAX_TCP_FLOWS)
+                    conns.push_back(x);
+            }
+            hybrid_allocate(conns, etran_tcp->_tcp_deadline_map_mmap->entry, now_ns);
+            hy_last_ns = now_ns;
+            hy_force = false;
+        }
+    }
+
     for (auto it = tcp_connections.begin(); it != tcp_connections.end();)
     {
         c = it->second;
@@ -1094,6 +1117,18 @@ void poll_tcp_cc_to(void)
         c->cc_last_ecnb = stats.c_ecnb;
         stats.c_ecnb -= last;
 
+        /* D2TCP: the deadline only changes how much congestion control backs off */
+        struct deadline_tcp_state *dl = &etran_tcp->_tcp_deadline_map_mmap->entry[c->cc_idx];
+        if (opt_dl_policy == DL_POLICY_D2TCP)
+        {
+            c->dl_d = d2tcp_d(c, dl, monotonic_ns());
+            dl->urgency_milli = (uint32_t)(c->dl_d * 1000); /* diagnostics: d x1000 */
+            if (c->dl_d != 1.0)
+                dl->policy_runs++;
+            if (c->dl_d > 1.0)
+                dl->urgent_runs++;
+        }
+
         /* run congestion control algorithm */
         if (c->algorithm == CC_TIMELY)
             timely_cc(c, &stats, curr_tsc);
@@ -1104,9 +1139,14 @@ void poll_tcp_cc_to(void)
 
         if (c->algorithm != CC_NONE)
         {
-            /* DeadlineTCP adjusts the rate chosen by congestion control */
-            deadline_cc(c, &etran_tcp->_tcp_deadline_map_mmap->entry[c->cc_idx], monotonic_ns());
-            set_cc_rate(c->cc_idx, c->cc_rate);
+            /* DeadlineTCP (modes) adjusts the rate chosen by congestion control */
+            if (opt_dl_policy == DL_POLICY_MODES)
+                deadline_cc(c, dl, monotonic_ns());
+            /* hybrid: pace at the redistributed rate, but keep TIMELY's own state in cc_rate */
+            if (opt_dl_policy == DL_POLICY_HYBRID && c->hy_rate_Bps)
+                set_cc_rate(c->cc_idx, (uint32_t)std::min(c->hy_rate_Bps * 8 / 1000, (uint64_t)MAX_LINK_BANDWIDTH));
+            else
+                set_cc_rate(c->cc_idx, c->cc_rate);
         }
 
         handle_retransmission(c, &stats, curr_tsc);
@@ -1281,6 +1321,7 @@ int tcp_accept(struct app_ctx_per_thread *tctx, struct appout_tcp_accept_t *tcp_
     c->cc_last_ecnb = 0;
     c->cc_rate = CC_TIMELY_INIT_RATE;
     c->cc_rexmits = 0;
+    c->dl_d = 1.0;
     c->cc_data = {0};
     c->cnt_tx_pending = 0;
     c->ts_tx_pending = 0;
@@ -1514,8 +1555,11 @@ int tcp_set_deadline(struct app_ctx_per_thread *tctx, struct appout_tcp_set_dead
     /* publish: eBPF reads gen to detect new parameters */
     __atomic_store_n(&dl->gen, dl->gen + 1, __ATOMIC_RELEASE);
 
-    /* apply right away: a short flow must not wait for the next CC interval in slow start */
-    if (c->algorithm != CC_NONE)
+    /* apply right away: a short flow must not wait for the next CC interval in slow start
+     * (modes only: D2TCP acts through congestion control backoff) */
+    if (opt_dl_policy == DL_POLICY_HYBRID)
+        hy_force = true;
+    if (c->algorithm != CC_NONE && opt_dl_policy == DL_POLICY_MODES)
     {
         deadline_cc(c, dl, monotonic_ns());
         set_cc_rate(c->cc_idx, c->cc_rate);

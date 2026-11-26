@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include <string.h>
 #include <stdint.h>
 #include <functional>
@@ -346,6 +347,11 @@ struct tcp_connection
     uint32_t cc_rate;
     /** Had retransmits. */
     uint32_t cc_rexmits;
+    /** D2TCP deadline imminence factor d (1 = no deadline), see d2tcp_d() */
+    double dl_d = 1.0;
+    /** hybrid policy: bytes_acked at the last allocation round, allocated rate (0 = none) */
+    uint64_t hy_last_acked = 0;
+    uint64_t hy_rate_Bps = 0;
 
     union
     {
@@ -412,6 +418,26 @@ struct flow_tuple_equal
                lhs.local_port == rhs.local_port;
     }
 };
+
+/* deadline policy (micro_kernel -P) */
+enum dl_policy
+{
+    DL_POLICY_MODES = 0, /* urgent / moderate / normal modes, deadline_cc() (Phases 4-6) */
+    DL_POLICY_D2TCP = 1, /* D2TCP: congestion cut (2a)^d / 2 on top of TIMELY, no modes */
+    DL_POLICY_HYBRID = 2, /* D2TCP backoff + one formula moving bandwidth from slack to needy flows (hybrid_allocate()) */
+};
+
+/* hybrid policy (hybrid_allocate() in cc.cc) */
+#define HY_INTERVAL_NS 200000ULL     /* redistribution round */
+#define HY_GAMMA 1.0                 /* target = R_req (1 + HY_GAMMA rho); 0.25 finished urgent flows right at the deadline */
+#define HY_GUARD_RTTS 4              /* aim this many RTTs (and 10%) before the deadline */
+extern int opt_dl_policy;
+
+/* D2TCP (Vamanan et al., SIGCOMM 2012): d = Tc / D clamped to [D2TCP_D_MIN, D2TCP_D_MAX] */
+#define D2TCP_D_MIN 0.5
+#define D2TCP_D_MAX 2.0
+
+void hybrid_allocate(std::vector<struct tcp_connection *> &conns, struct deadline_tcp_state *dl_map, uint64_t now_ns);
 
 // external functions
 int poll_tcp_handshake_events(void);

@@ -1,3 +1,6 @@
+#include <unistd.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <math.h>
 
@@ -235,6 +238,140 @@ void dctcp_rate_cc(struct tcp_connection *c, struct bpf_cc_snapshot *stats, uint
     c->cc_rexmits = 0;
 }
 
+/**
+ * D2TCP: turn a multiplicative cut of fraction a (rate *= 1 - a) into the
+ * deadline-aware cut. In DCTCP terms a = alpha / 2; D2TCP cuts p / 2 with
+ * p = alpha^d, so a' = (2a)^d / 2. d = 1 (no deadline) keeps a unchanged; a flow
+ * far from its deadline (d < 1) backs off more, a flow that is behind (d > 1) less.
+ */
+static inline double d2tcp_cut(double a, double d)
+{
+    if (d == 1.0 || a <= 0)
+        return a;
+    double alpha = std::min(2 * a, 1.0);
+    return std::pow(alpha, d) / 2;
+}
+
+/**
+ * D2TCP deadline imminence factor d = Tc / D: Tc is the time to send the remaining
+ * bytes at 3/4 of the current rate (average over the sawtooth, as in the paper),
+ * D the time left. 1 for flows without deadline, D2TCP_D_MAX once it has passed.
+ */
+double d2tcp_d(struct tcp_connection *c, struct deadline_tcp_state *dl, uint64_t now_ns)
+{
+    if ((dl->flags & (DL_F_DEADLINE | DL_F_SIZE)) != (DL_F_DEADLINE | DL_F_SIZE) || dl->bytes_sent >= dl->total_bytes)
+        return 1.0;
+    int64_t t_rem = (int64_t)(dl->deadline_ns - now_ns);
+    if (t_rem <= 0)
+        return D2TCP_D_MAX;
+    double rate_Bps = std::max((double)c->cc_rate * 1000 / 8 * 0.75, 1.0);
+    double tc_ns = (double)(dl->total_bytes - dl->bytes_sent) / rate_Bps * 1e9;
+    return std::min(std::max(tc_ns / t_rem, D2TCP_D_MIN), D2TCP_D_MAX);
+}
+
+/**
+ * Hybrid deadline policy (-P hybrid): TIMELY with the D2TCP backoff decides each
+ * flow's rate cc_i (and with it the total); one continuous formula moves bandwidth
+ * from flows with slack to flows that need more. No modes, no capacity estimate.
+ *
+ *   R_req_i   = B_rem_i / (0.9 T_rem_i - HY_GUARD_RTTS RTT)   (aim a bit before the deadline)
+ *   rho_i     = R_req_i / cc_i                               (needed share of what CC gives)
+ *   T_i       = R_req_i (1 + HY_GAMMA rho_i)                 (target, margin grows with urgency)
+ *   deficit_i = max(0, T_i - cc_i),  excess_i = max(0, cc_i - T_i)   (no deadline: excess = cc)
+ *   p         = min(1, sum deficit / sum excess)             (host-wide pressure)
+ *   slack:  pace_i = cc_i - p excess_i                       (yields only what others need)
+ *   needy:  pace_i = cc_i + deficit_i min(1, sum excess / sum deficit)
+ *   d_i       = clamp(rho_i, D2TCP_D_MIN, D2TCP_D_MAX)       (D2TCP backoff in timely_cc)
+ *
+ * The released bandwidth equals what the needy flows get, so the total never
+ * exceeds what congestion control allows. With nobody short of its target p = 0:
+ * every flow runs at its congestion control rate (no idle bandwidth).
+ * hy_rate_Bps = 0: pace at cc_i.
+ */
+void hybrid_allocate(std::vector<struct tcp_connection *> &conns, struct deadline_tcp_state *dl_map, uint64_t now_ns)
+{
+    struct item { struct tcp_connection *c; struct deadline_tcp_state *dl; double cc, target; bool has_dl; };
+    std::vector<struct item> fl;
+    double sum_def = 0, sum_exc = 0;
+    for (auto c : conns)
+    {
+        struct deadline_tcp_state *dl = &dl_map[c->cc_idx];
+        double cc = (double)c->cc_rate * 1000 / 8;
+        bool has_dl = (dl->flags & (DL_F_DEADLINE | DL_F_SIZE)) == (DL_F_DEADLINE | DL_F_SIZE);
+        c->hy_rate_Bps = 0;
+        if (has_dl && dl->bytes_sent >= dl->total_bytes)
+        {
+            dl->mode = DL_MODE_DONE;
+            c->dl_d = 1.0;
+            continue;
+        }
+        double target = 0;
+        if (has_dl)
+        {
+            double rtt_ns = (dl->srtt_us ? dl->srtt_us : c->cc_last_rtt) * 1000.0;
+            double t_goal = 0.9 * (double)(int64_t)(dl->deadline_ns - now_ns) - HY_GUARD_RTTS * rtt_ns;
+            double b_rem = (double)(dl->total_bytes - dl->bytes_sent);
+            const double link_Bps = MAX_LINK_BANDWIDTH * 1000.0 / 8;
+            double r_req = t_goal > 0 ? b_rem * 1e9 / t_goal : link_Bps;
+            double rho = r_req / std::max(cc, 1.0);
+            target = std::min(r_req * (1 + HY_GAMMA * rho), link_Bps);
+            c->dl_d = std::min(std::max(rho, D2TCP_D_MIN), D2TCP_D_MAX);
+            dl->r_required = (uint64_t)r_req;
+            dl->urgency_milli = (uint32_t)(c->dl_d * 1000);
+            dl->policy_runs++;
+        }
+        fl.push_back({c, dl, cc, target, has_dl});
+        if (target > cc)
+            sum_def += target - cc;
+        else
+            sum_exc += cc - target;
+    }
+    if (sum_def <= 0)
+    {
+        for (auto &f : fl)
+            if (f.has_dl)
+            {
+                f.dl->pacing_rate = (uint64_t)f.cc;
+                f.dl->mode = DL_MODE_NORMAL;
+            }
+        return;
+    }
+    double p = sum_exc > 0 ? std::min(1.0, sum_def / sum_exc) : 0;   /* share of excess released */
+    double cover = sum_exc > 0 ? std::min(1.0, sum_exc / sum_def) : 0; /* share of deficit covered */
+    for (auto &f : fl)
+    {
+        double pace;
+        if (f.target > f.cc)
+        {
+            pace = f.cc + (f.target - f.cc) * cover;
+            if (f.has_dl)
+            {
+                f.dl->urgent_runs++;
+                f.dl->mode = DL_MODE_URGENT;
+            }
+        }
+        else
+        {
+            pace = f.cc - p * (f.cc - f.target);
+            if (f.has_dl)
+                f.dl->mode = DL_MODE_NORMAL;
+        }
+        f.c->hy_rate_Bps = (uint64_t)std::max(pace, 1.0);
+        if (f.has_dl)
+        {
+            f.dl->pacing_rate = f.c->hy_rate_Bps;
+            f.dl->pacing_max = std::max(f.dl->pacing_max, f.dl->pacing_rate);
+        }
+    }
+    {
+        static unsigned int dbg = 0;
+        static const bool on = access("/tmp/hy_debug", F_OK) == 0;
+        if (on && dbg++ % 25 == 0)
+            fprintf(stderr, "HY t_ms %.1f n %zu deficit %.2f excess %.2f Gbps p %.2f cover %.2f\n",
+                    now_ns / 1e6, fl.size(), sum_def * 8 / 1e9, sum_exc * 8 / 1e9, p, cover);
+    }
+}
+
 void timely_cc(struct tcp_connection *c, struct bpf_cc_snapshot *stats, uint64_t curr_tsc)
 {
     struct cc_timely *cc = &c->cc_data.timely;
@@ -324,6 +461,8 @@ void timely_cc(struct tcp_connection *c, struct bpf_cc_snapshot *stats, uint64_t
         uint32_t d = ((uint64_t)UINT32_MAX * CC_TIMELY_THIGH) / new_rtt;
         uint32_t b = UINT32_MAX - d;
         uint32_t a = (((uint64_t)CC_TIMELY_BETA) * b) / UINT32_MAX;
+        if (opt_dl_policy != DL_POLICY_MODES)
+            a = (uint32_t)(d2tcp_cut((double)a / UINT32_MAX, c->dl_d) * UINT32_MAX);
         // uint32_t old_rate = c->cc_rate;
         c->cc_rate = (((uint64_t)c->cc_rate) * (UINT32_MAX - a)) / UINT32_MAX;
         cc->hai_cnt = 0;
@@ -350,6 +489,8 @@ void timely_cc(struct tcp_connection *c, struct bpf_cc_snapshot *stats, uint64_t
 
         int64_t a = ((int64_t)(CC_TIMELY_BETA / 2)) * normalized_gradient;
         int64_t b = a / INT16_MAX;
+        if (opt_dl_policy != DL_POLICY_MODES)
+            b = (int64_t)(d2tcp_cut(std::min((double)b / INT32_MAX, 1.0), c->dl_d) * INT32_MAX);
         int64_t d = (b <= INT32_MAX ? INT32_MAX - b : 0);
         int64_t e = ((int64_t)(uint64_t)c->cc_rate) * d;
         int64_t f = e / INT32_MAX;
