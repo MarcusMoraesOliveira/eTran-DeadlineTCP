@@ -1,0 +1,4 @@
+# Phase 6 twoclass, N = 2, 400 MB total
+# start_us size_bytes deadline_us
+0 200000000 552500
+0 200000000 1105000

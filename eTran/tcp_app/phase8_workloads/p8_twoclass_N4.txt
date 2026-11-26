@@ -1,0 +1,6 @@
+# Phase 8 twoclass, N = 4, 400 MB total, T = 500 ms
+# start_us size_bytes deadline_us
+0 100000000 425000
+0 100000000 425000
+0 100000000 850000
+0 100000000 850000

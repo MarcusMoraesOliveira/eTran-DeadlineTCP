@@ -431,6 +431,13 @@ static int run_workload(void)
             return -1;
         }
     }
+    /* flow -> local port, to match per-connection stats (ss) to flows */
+    for (size_t i = 0; i < wf.size(); i++) {
+        struct sockaddr_in la = {};
+        socklen_t ll = sizeof(la);
+        if (!getsockname(wf[i].fd, (struct sockaddr *)&la, &ll))
+            printf("CONN %zu lport %u\n", i, ntohs(la.sin_port));
+    }
     printf("connected %zu flows\n", wf.size());
 
     char *buf = (char *)calloc(1, wl_chunk);
