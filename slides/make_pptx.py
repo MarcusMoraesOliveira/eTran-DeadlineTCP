@@ -1,7 +1,9 @@
-"""Builds DeadlineTCP_Fase5.pptx with the same content as deck.html.
+"""Builds DeadlineTCP_Fase6.pptx: the Phase 5 deck (same content as deck.html)
+followed by the Phase 6 slides (10-15).
 Everything is native PowerPoint shapes / tables, so it is editable.
 Coordinates are written in the HTML deck's 1280x720 px space (1 px = 9525 EMU)."""
 import math
+import os
 from pptx import Presentation
 from pptx.util import Emu, Pt
 from pptx.dml.color import RGBColor
@@ -16,7 +18,7 @@ SANS, MONO = "Calibri", "Consolas"
 C = dict(ink="12161C", ink2="4C5563", ink3="7C8594", rule="E2E5EA", box="D5D9E0", soft="F2F4F7",
          a="2A78D6", asoft="E6F0FB", aline="9CC0EC", b="EB6834", bsoft="FDEEE7", good="1F7A3F",
          bad="B3261E", white="FFFFFF", slot="E6E9EE", grid="ECEEF2")
-TOTAL = 9
+TOTAL = 15
 ox, oy = 0, 0  # origin of the current figure (set per slide)
 
 
@@ -133,7 +135,7 @@ def new_slide():
 
 # ---------------- 1. Title ----------------
 s = new_slide()
-text(s, 80, 278, 1120, 24, "DEADLINETCP NO ETRAN · FASE 5", 15, "a", font=MONO)
+text(s, 80, 278, 1120, 24, "DEADLINETCP NO ETRAN · FASES 5 E 6", 15, "a", font=MONO)
 text(s, 80, 310, 1120, 70, "DeadlineTCP", 52, "ink", True)
 text(s, 80, 392, 1000, 40, "Pacing guiado por deadline na pilha TCP AF_XDP / eBPF do eTran.", 26, "ink2")
 footer(s, 1, "DeadlineTCP")
@@ -369,7 +371,7 @@ footer(s, 8, "Fonte: Vamanan, Hasan, Vijaykumar. Deadline-Aware Datacenter TCP. 
 
 # ---------------- 9. Takeaways ----------------
 s = new_slide()
-header(s, "Conclusões", "A Fase 5 funciona para prazos viáveis; restam algumas limitações")
+header(s, "Conclusões · Fase 5", "A Fase 5 funciona para prazos viáveis; restam algumas limitações")
 cols = [("O que funciona", ["Um fluxo com folga cede banda a um mais urgente",
                             "O fluxo urgente recebe cerca de 2,4× o goodput e termina primeiro",
                             "O fluxo que cede ainda cumpre o próprio prazo"]),
@@ -382,8 +384,9 @@ for i, (h, items) in enumerate(cols):
     text(s, x, 266, 536, 360, [[("•  ", {"color": "ink3"}), (t, {})] for t in items], 20, "ink2", lsp=1.25)
 footer(s, 9, "DeadlineTCP")
 
-out = "/users/marcusVM/eTran-DeadlineTCP/slides/DeadlineTCP_Fase5.pptx"
-import os
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "phase6_slides.py")).read())
+
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DeadlineTCP_Fase6.pptx")
 os.makedirs(os.path.dirname(out), exist_ok=True)
 prs.save(out)
 print("saved", out)

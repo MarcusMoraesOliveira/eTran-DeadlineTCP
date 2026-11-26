@@ -276,6 +276,20 @@ static inline bool sync_state(struct app_ctx_per_thread *tctx, struct eTrantcp_c
     // ack bytes
     if (ack_bytes != POISON_32 && ack_bytes)
     {
+        if (unlikely(ack_bytes > conn->txb_sent))
+        {
+            /* ACK covers bytes we rewound for resending (go-back that eBPF
+             * had not applied yet, or a spurious one): they are freed below,
+             * so never resend them. Leaving txb_head behind them made the
+             * next retransmission start before the oldest unacked packet
+             * ("no packet at txb_head": stall) */
+            uint32_t extra = std::min(ack_bytes - conn->txb_sent, conn->txb_allocated);
+            conn->txb_head += extra;
+            if (conn->txb_head >= conn->tx_buf_size)
+                conn->txb_head -= conn->tx_buf_size;
+            conn->txb_allocated -= extra;
+            ack_bytes = conn->txb_sent + extra;
+        }
         conn->txb_sent -= std::min(ack_bytes, conn->txb_sent);
         conn->progress_tsc = get_cycles();
 #ifdef DEBUG
@@ -423,6 +437,40 @@ out:
 }
 
 /**
+ * @brief reap the completion ring of NIC queue qidx (shared with the slowpath):
+ *        free the frames of control packets, count completed data packets
+ */
+static inline void tcp_reap_cq(struct app_ctx_per_thread *tctx, unsigned int qidx)
+{
+    struct thread_bcache *bc = &tctx->iobuffer;
+    struct xsk_ring_cons *cq;
+    unsigned int idx_cq = 0, rcvd;
+    uint32_t sp = 0;
+
+    if (!tctx->txrx_xsk_info[qidx]->outstanding)
+        return;
+    CQ_LOCK(qidx);
+    cq = CQ(qidx);
+    rcvd = eTran_cq__peek(cq, std::min(tctx->txrx_xsk_info[qidx]->outstanding, TX_BATCH_SIZE), &idx_cq, tctx->actx->uring[qidx].comp_offset);
+    for (unsigned int i = 0; i < rcvd; i++) {
+        uint64_t addr = *eTran_cq__comp_addr(cq, idx_cq + i, tctx->actx->uring[qidx].comp_offset);
+        if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr) ||
+            (tcp_txmeta_get_flag(tctx->txrx_xsk_info[qidx]->umem_area, addr) & FLAG_SYNC))) {
+            thread_bcache_prod(bc, addr);
+            if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr))) {
+                sp++;
+            }
+        }
+    }
+    if (rcvd)
+    {
+        eTran_cq__release(cq, rcvd, tctx->actx->uring[qidx].comp_offset);
+        tctx->txrx_xsk_info[qidx]->outstanding -= rcvd - sp;
+    }
+    CQ_UNLOCK(qidx);
+}
+
+/**
  * @brief Polling events from NIC
  * @param tctx thread context
  * @param ret_events return events
@@ -439,8 +487,7 @@ int tcp_nic_poll(struct app_ctx_per_thread *tctx, struct eTrantcp_event *ret_eve
     struct thread_bcache *bc = &tctx->iobuffer;
     struct eTrantcp_connection *cached_conn = NULL;
     struct xsk_ring_prod *fq;
-    struct xsk_ring_cons *cq;
-    unsigned int idx_fq = 0, idx_cq = 0;
+    unsigned int idx_fq = 0;
     size_t cached_rx_bump = 0;
     bool cached_sendbuf_event = false;
     uint64_t addrs[64];
@@ -448,29 +495,7 @@ int tcp_nic_poll(struct app_ctx_per_thread *tctx, struct eTrantcp_event *ret_eve
 
     for (qidx = 0; qidx < nr_nic_queues; qidx++)
     {
-        uint32_t sp = 0;
-        if (tctx->txrx_xsk_info[qidx]->outstanding)
-        {
-            CQ_LOCK(qidx);
-            cq = CQ(qidx);
-            rcvd = eTran_cq__peek(cq, std::min(tctx->txrx_xsk_info[qidx]->outstanding, TX_BATCH_SIZE), &idx_cq, tctx->actx->uring[qidx].comp_offset);
-            for (unsigned int i = 0; i < rcvd; i++) {
-                uint64_t addr = *eTran_cq__comp_addr(cq, idx_cq + i, tctx->actx->uring[qidx].comp_offset);
-                if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr) || 
-                    (tcp_txmeta_get_flag(tctx->txrx_xsk_info[qidx]->umem_area, addr) & FLAG_SYNC))) {
-                    thread_bcache_prod(bc, addr);
-                    if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr))) {
-                        sp++;
-                    }
-                }
-            }
-            if (rcvd)
-            {
-                eTran_cq__release(cq, rcvd, tctx->actx->uring[qidx].comp_offset);
-                tctx->txrx_xsk_info[qidx]->outstanding -= rcvd - sp;
-            }
-            CQ_UNLOCK(qidx);
-        }
+        tcp_reap_cq(tctx, qidx);
     }
 
     qidx = tctx->next_rcv_qidx;
@@ -704,7 +729,6 @@ int tcp_nic_poll_epoll(struct app_ctx_per_thread *tctx, struct eTrantcp_event *r
     int j;
     unsigned int nr_nic_queues = tctx->actx->nr_nic_queues;
     struct thread_bcache *bc = &tctx->iobuffer;
-    struct xsk_ring_cons *cq;
     struct xsk_ring_prod *fq;
     int nfds;
     struct epoll_event events[nr_nic_queues + 1];
@@ -716,33 +740,11 @@ int tcp_nic_poll_epoll(struct app_ctx_per_thread *tctx, struct eTrantcp_event *r
     size_t cached_rx_bump = 0;
     bool cached_sendbuf_event = false;
     unsigned int rcvd;
-    unsigned int idx_fq = 0, idx_cq = 0, idx_rx = 0;
+    unsigned int idx_fq = 0, idx_rx = 0;
 
     for (qidx = 0; qidx < nr_nic_queues; qidx++)
     {
-        uint32_t sp = 0;
-        if (tctx->txrx_xsk_info[qidx]->outstanding)
-        {
-            CQ_LOCK(qidx);
-            cq = CQ(qidx);
-            rcvd = eTran_cq__peek(cq, std::min(tctx->txrx_xsk_info[qidx]->outstanding, TX_BATCH_SIZE), &idx_cq, tctx->actx->uring[qidx].comp_offset);
-            for (unsigned int i = 0; i < rcvd; i++) {
-                uint64_t addr = *eTran_cq__comp_addr(cq, idx_cq + i, tctx->actx->uring[qidx].comp_offset);
-                if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr) || 
-                    (tcp_txmeta_get_flag(tctx->txrx_xsk_info[qidx]->umem_area, addr) & FLAG_SYNC))) {
-                    thread_bcache_prod(bc, addr);
-                    if (unlikely(tcp_txmeta_get_from_slowpath(tctx->txrx_xsk_info[qidx]->umem_area, addr))) {
-                        sp++;
-                    }
-                }
-            }
-            if (rcvd)
-            {
-                eTran_cq__release(cq, rcvd, tctx->actx->uring[qidx].comp_offset);
-                tctx->txrx_xsk_info[qidx]->outstanding -= rcvd - sp;
-            }
-            CQ_UNLOCK(qidx);
-        }
+        tcp_reap_cq(tctx, qidx);
     }
 
     nr_event += process_tcp_kernel_events(tctx, ret_events + nr_event, budget - nr_event);
@@ -867,6 +869,21 @@ size_t tcp_flow_tx_segmentation_zc_retransmission(struct app_ctx_per_thread *tct
      * also holds acked but not yet freed bytes and failed on an exact packet
      * boundary (<): it could resend the wrong packet under the go-back position
      * (shifted stream) or nothing at all (rewound bytes never resent: stall) */
+    if (!conn->unack_tx_addrs.empty())
+    {
+        /* txb_head before the oldest packet we still hold: those bytes were
+         * acked and freed, resend from the oldest packet instead */
+        uint32_t front = conn->unack_tx_addrs.front().pos;
+        uint32_t gap = front >= conn->txb_head ? front - conn->txb_head
+                                               : front + conn->tx_buf_size - conn->txb_head;
+        if (unlikely(gap && gap < conn->txb_allocated && gap < (conn->tx_buf_size >> 1)))
+        {
+            conn->txb_head = front;
+            conn->txb_allocated -= gap;
+            len -= std::min((size_t)gap, len);
+        }
+    }
+
     auto it = conn->unack_tx_addrs.begin();
     while (it != conn->unack_tx_addrs.end() && it->pos != conn->txb_head)
         it++;
@@ -988,6 +1005,12 @@ void tcp_flow_tx_segmentation_zc(struct app_ctx_per_thread *tctx, struct eTrantc
         while (xsk_ring_prod__reserve(tx, batch_nr_buffers, &idx_tx) < batch_nr_buffers)
         {
             kick_tx(tctx->txrx_xsk_fd[qidx], tx);
+            /* the kernel only consumes the TX ring while the completion ring
+             * has room, and completions were only reaped in the poll path:
+             * with 2048 completions pending this loop spun forever (every
+             * flow stalled after one TX ring of packets, and the slowpath's
+             * timeout packets, which share the completion ring, never left) */
+            tcp_reap_cq(tctx, qidx);
         }
 
         for (unsigned int i = 0; i < batch_nr_buffers; i++)

@@ -43,7 +43,9 @@
 // Number of intervals without ACKs before retransmit
 #define REXMIT_INTS 4
 #define TCP_RTT_INIT 50
-#define TCP_RTO_MIN 4000
+/* 4 ms fired spuriously with 16 flows sharing one receiver thread (seen: >800
+ * timeout go-backs per run, most of them spurious, then libetran/eBPF desync) */
+#define TCP_RTO_MIN 20000
 
 const unsigned int MAX_NR_CONN = 65536;
 const uint16_t TCP_SYN_RETRY = 3;

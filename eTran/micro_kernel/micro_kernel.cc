@@ -103,7 +103,7 @@ static int parse_mc_args(int argc, char *argv[])
     int opt;
     int ret = 0;
 
-    while ((opt = getopt(argc, argv, "q:i:l:g:nbhw:")) != -1)
+    while ((opt = getopt(argc, argv, "q:i:l:t:g:nbhw:")) != -1)
     {
         switch (opt)
         {
@@ -131,6 +131,16 @@ static int parse_mc_args(int argc, char *argv[])
             }
             opt_tcp_tx_buf_size = opt_tcp_rx_buf_size;
             break;
+        case 't':
+            /* TCP send buffer only (after -l): a send buffer smaller than the
+             * peer's receive buffer keeps the in-flight data below the window */
+            opt_tcp_tx_buf_size = atoi(optarg);
+            if (opt_tcp_tx_buf_size < 2048 || opt_tcp_tx_buf_size > 524288)
+            {
+                ret = -EINVAL;
+                goto out;
+            }
+            break;
         case 'w':
             opt_workload_type = atoi(optarg);
             if (opt_workload_type < 1 || opt_workload_type > 5)
@@ -153,7 +163,8 @@ static int parse_mc_args(int argc, char *argv[])
                     "Homa options:\n"
                     "\t[-w Workload type], default:5\n"
                     "TCP options:\n"
-                    "\t[-l TCP buffer size], default:524288\n");
+                    "\t[-l TCP buffer size], default:524288\n"
+                    "\t[-t TCP send buffer size, after -l], default: -l\n");
             ret = -EINVAL;
             goto out;
         }

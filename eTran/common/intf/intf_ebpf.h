@@ -229,7 +229,18 @@ struct deadline_tcp_state {
     __u32 urgency_milli;
     /** gain over R_available applied in DL_MODE_URGENT, x1000 */
     __u32 urgent_gain_milli;
-    __u8 _pad[56];
+
+    /* ---- loss recovery diagnostics (eBPF, Phase 6) ---- */
+    __u32 dbg_gb_dupack;     /* go-back after 3 duplicate ACKs */
+    __u32 dbg_gb_timeout;    /* go-back after slowpath timeout */
+    __u32 dbg_ack_ff;        /* ACK beyond tx_next_seq: fast-forward (spurious go-back) */
+    __u32 dbg_bad_ack;       /* ACK outside the valid range */
+    __u32 dbg_bad_seq;       /* segment outside the receive window */
+    __u32 dbg_rx_trim_drop;  /* segment overflowing the window: payload dropped */
+    __u32 dbg_rx_ooo_drop;   /* out-of-order segment not adjacent to the ooo interval */
+    __u32 dbg_tx_pos_drop;   /* tx packet at a position we do not expect: dropped */
+    __u32 dbg_tx_skip_fwd;   /* tx packet ahead of us: skipped forward */
+    __u8 _pad[20];
 } __attribute__((packed, aligned(64)));
 #ifdef __cplusplus
 static_assert(sizeof(struct deadline_tcp_state) == 320, "deadline_tcp_state size is not 320 bytes");
@@ -306,6 +317,10 @@ struct bpf_tcp_conn {
 
     /* last resync answered for a FLAG_RESYNC probe (tcp_tx_process) */
     __u64 resync_ts;
+
+    /* set by fast_retransmit(): libetran has not resumed at tx_next_pos yet,
+     * packets at other positions are stale (submitted before it saw the go-back) */
+    __u8 go_back_pending;
 
 } __attribute__((packed, aligned(64)));
 

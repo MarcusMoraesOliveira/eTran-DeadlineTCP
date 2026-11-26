@@ -504,6 +504,7 @@ static __always_inline __u32 fast_retransmit(struct bpf_tcp_conn *c, struct bpf_
 
     c->tx_sent = 0;
     cc->txp = 0;
+    c->go_back_pending = 1;
 
     /* cut rate by half if first drop in control interval */
     if (cc->cnt_tx_drops == 0) {
@@ -524,6 +525,9 @@ static __always_inline int tcp_tx_resync(struct bpf_tcp_conn *c, struct meta_inf
         return XDP_DROP;
     c->resync_ts = now;
     c->tx_pending = 0;
+    /* libetran's send timer fired (>= 10 ms after any go-back): no stale
+     * packets left, let it skip forward again if it resumes ahead of us */
+    c->go_back_pending = 0;
     data_meta->rx.go_back_pos = c->tx_next_pos | RECOVERY_MASK | RESYNC_MASK;
     data_meta->rx.qid = POISON_32;
     data_meta->rx.conn = c->opaque_connection;
@@ -582,6 +586,7 @@ static __always_inline int tcp_tx_process(struct iphdr *iph, struct tcphdr *tcph
             return XDP_DROP;
         }
         data_meta->rx.go_back_pos = fast_retransmit(c, cc);
+        dl->dbg_gb_timeout++;
         // prepare to redirect to userspace
         data_meta->rx.qid = POISON_32;
         data_meta->rx.conn = c->opaque_connection;
@@ -638,16 +643,25 @@ static __always_inline int tcp_tx_process(struct iphdr *iph, struct tcphdr *tcph
          * we never reach and us waiting for one it already freed (stall) */
         __u32 ahead = tx_pos >= c->tx_next_pos ? tx_pos - c->tx_next_pos
                                                : tx_pos + c->tx_buf_size - c->tx_next_pos;
-        if (!c->tx_sent && ahead < (c->tx_buf_size >> 1)) {
+        /* but not right after a go-back: fast_retransmit() also leaves
+         * tx_sent == 0, and the packets libetran submitted before it saw the
+         * go-back are ahead of tx_next_pos. Skipping forward to them jumped
+         * over the lost bytes: the receiver kept the hole forever, every
+         * resend from the go-back position was dropped as behind (stall) */
+        if (!c->tx_sent && !c->go_back_pending && ahead < (c->tx_buf_size >> 1)) {
             c->tx_next_seq += ahead;
             c->tx_next_pos = tx_pos;
+            dl->dbg_tx_skip_fwd++;
             goto pos_ok;
         }
+        dl->dbg_tx_pos_drop++;
         TCP_UNLOCK(c);
         xdp_egress_log("tx_pos(%u) != c->tx_next_pos(%u)", tx_pos, c->tx_next_pos);
         // bpf_printk("tx_pos(%u) != c->tx_next_pos(%u)", tx_pos, c->tx_next_pos);
         return XDP_DROP;
     }
+    /* libetran resumed at our position: the go-back is complete */
+    c->go_back_pending = 0;
 pos_ok:
 
     if (tx_pending)
@@ -958,6 +972,7 @@ static __always_inline int tcp_rx_process(struct tcphdr *tcph, struct bpf_tcp_co
                 c->tx_pending = 0;
                 tx_bump = c->tx_sent;
                 go_back_pos = c->tx_next_pos | RECOVERY_MASK | RESYNC_MASK;
+                dl->dbg_ack_ff++;
             }
             cc->cnt_rx_ack_bytes += tx_bump;
             if (unlikely(tcph->ece == 1))
@@ -987,11 +1002,13 @@ static __always_inline int tcp_rx_process(struct tcphdr *tcph, struct bpf_tcp_co
                 /* keep RECOVERY_MASK in the local: a go-back to position 0 must
                  * still be reported to libetran (go_back_pos was tested as a bool) */
                 go_back_pos = fast_retransmit(c, cc) | RECOVERY_MASK;
+                dl->dbg_gb_dupack++;
                 xdp_log("Duplicate ACK triggers fast retransmission");
                 goto unlock;
             }
         } else {
             trigger_ack = false;
+            dl->dbg_bad_ack++;
             xdp_log_err("Bad ack");
             goto unlock;
         }
@@ -1004,6 +1021,7 @@ static __always_inline int tcp_rx_process(struct tcphdr *tcph, struct bpf_tcp_co
         /* keep trigger_ack (set when there is payload): a duplicate segment
          * means our ACK was lost, and only a new ACK stops the sender from
          * retransmitting it forever (RFC 9293: ACK unacceptable segments) */
+        dl->dbg_bad_seq++;
         xdp_log_err("Bad seq");
         goto unlock;
     }
@@ -1015,7 +1033,10 @@ static __always_inline int tcp_rx_process(struct tcphdr *tcph, struct bpf_tcp_co
          * to a position inside a packet and libetran, which resends whole
          * packets, would shift the stream (duplicate bytes at the receiver,
          * txb_sent underflow at the sender, stall). Drop the payload and ACK. */
+    {
         payload_len = 0;
+        dl->dbg_rx_trim_drop++;
+    }
     else if (likely(payload_len >= trim_start))
         payload_len -= trim_start;
     data_meta->rx.poff = payload_off;
@@ -1044,6 +1065,7 @@ static __always_inline int tcp_rx_process(struct tcphdr *tcph, struct bpf_tcp_co
         } else {
             // unfortunately, we can't accept this payload
             payload_len = 0;
+            dl->dbg_rx_ooo_drop++;
             data_meta->rx.plen = POISON_16;
             xdp_log("Drop packet, ooo_start(%u), ooo_len(%u)", c->rx_ooo_start, c->rx_ooo_len);
         }

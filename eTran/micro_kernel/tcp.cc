@@ -1580,7 +1580,12 @@ void slow_path_send_tcp(struct app_ctx *actx, struct pkt_tcp *tcphdr, uint16_t l
 
     xsk_ring_prod__submit(&xsk_info->tx, 1);
 
-    kick_tx(xsk_info);
+    /* always kick: kick_tx() only does when needs_wakeup is set, which it is
+     * not while the applications keep NAPI busy on this queue. Timeout packets
+     * then stayed in this ring (never reached the eBPF egress hook, so no
+     * timeout retransmission ever happened) until it was 3/4 full and every
+     * later timeout was skipped: flows with lost data stalled forever */
+    sendto(xsk_socket__fd(xsk_info->xsk), nullptr, 0, MSG_DONTWAIT, nullptr, 0);
 
     return;
 }

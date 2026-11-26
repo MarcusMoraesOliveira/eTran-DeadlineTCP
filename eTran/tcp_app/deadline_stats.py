@@ -24,7 +24,7 @@ import subprocess
 import time
 
 # struct deadline_tcp_state in common/intf/intf_ebpf.h
-FMT = "<QQIIIIQQQIIQQQQQIIIIQQQQQQQQQQQQqqIIIHHQII56x"
+FMT = "<QQIIIIQQQIIQQQQQIIIIQQQQQQQQQQQQqqIIIHHQIIIIIIIIIII20x"
 FIELDS = ["deadline_ns", "total_bytes", "_rsvd", "flags", "gen", "ebpf_seen_gen",
           "start_ns", "bytes_sent", "delivery_rate", "srtt_us", "min_rtt_us",
           "bytes_acked", "retx_bytes", "last_ack_ns", "dr_win_start_ns", "dr_win_bytes",
@@ -33,7 +33,9 @@ FIELDS = ["deadline_ns", "total_bytes", "_rsvd", "flags", "gen", "ebpf_seen_gen"
           "bw_max0_t", "bw_max0_v", "bw_max1_t", "bw_max1_v", "bw_max2_t", "bw_max2_v",
           "r_required", "r_target", "pacing_rate", "slack_ns", "t_remaining_ns",
           "cwnd_target", "mode", "policy_runs", "urgent_runs", "moderate_runs", "pacing_max",
-          "urgency_milli", "urgent_gain_milli"]
+          "urgency_milli", "urgent_gain_milli",
+          "dbg_gb_dupack", "dbg_gb_timeout", "dbg_ack_ff", "dbg_bad_ack", "dbg_bad_seq",
+          "dbg_rx_trim_drop", "dbg_rx_ooo_drop", "dbg_tx_pos_drop", "dbg_tx_skip_fwd"]
 assert struct.calcsize(FMT) == 320
 MODES = {0: "none", 1: "normal", 2: "moderate", 3: "URGENT", 4: "done"}
 
